@@ -44,70 +44,29 @@ void loop() {
     if (!checkUSBPower(lcdModuleOK)) return;                                        // Stops here if USB power is low
     if (temperatureSensorModuleOK) DisplayNonContactTemperatureSensorReading();     // Read temperature
     if (lcdModuleOK) Turn_On_LiquidCrystal_I2C_Display(temperatureSensorModuleOK);  // Display temperature readings, and error mgs
-    activateControlRelay(temperatureSensorModuleOK);
+    activateControlRelay(temperatureSensorModuleOK); // activate relay by temperature
   }
 }
 // ---------------------------------------------------------------------------------------------
 bool checkUSBPower(bool lcdModuleOK) {
-  // Measure internal 1.1V reference against the Nano's 5V rail
-  ADMUX = _BV(REFS0) | _BV(MUX3) | _BV(MUX2) | _BV(MUX1);
-  delay(2);
-  ADCSRA |= _BV(ADSC);
-  while (bit_is_set(ADCSRA, ADSC))
-    ;
+  float vcc = readVcc();  // Measure and store the Nano's current 5V USB rail voltage
 
-  uint8_t low = ADCL;
-  uint8_t high = ADCH;
-  long result = (high << 8) | low;
-  float vcc = (result > 0) ? (1125.3 / result) : 0.0;
+  powerOK = (vcc >= lowVoltageLimit);  // Set true if USB voltage meets or exceeds the safe limit (4.3V)
 
-  powerOK = (vcc >= lowVoltageLimit);
   Serial.print("USB Power: ");
   Serial.print(vcc, 2);
   Serial.println(powerOK ? "V (OK)" : "V (LOW!)");
 
-  if (!powerOK) {
-    digitalWrite(relayPin, LOW);
-    relayActivatedByHighTemperature = false;
-
-    if (lcdModuleOK) {
-      lcd.clear();
-      labelsPrinted = false;
-      lcd.setCursor(0, 0);
-      lcd.print("Low USB Power!");
-      lcd.setCursor(0, 1);
-      lcd.print("Voltage: ");
-      lcd.print(vcc, 2);
-      lcd.print("V");
-    }
-    return false;
-  }
-  return true;
+  return handleLowUSBPower(lcdModuleOK, vcc);  // If power is low, cut relay and show LCD warning if LCD is connected
 }
 
 void activateControlRelay(bool temperatureSensorModuleOK) {
-  if (digitalRead(buttonPin) == LOW) return;  // Skip this method when btn is pressed
+  if (digitalRead(buttonPin) == LOW) return;                // Skip this method when btn is pressed for checking relay and fan
+  if (!is_Sensor_Ready(temperatureSensorModuleOK)) return;  // skip if temp sensor is not detected
 
-  if (!temperatureSensorModuleOK) {
-    digitalWrite(relayPin, LOW);
-    relayActivatedByHighTemperature = false;
-    return;
-  }
-
-  float tempF = mlx.readObjectTempF();  // edge case to prevent relay activation from bad temp reading
-  if (isnan(tempF) || tempF < -94.0 || tempF > 716.0) {
-    digitalWrite(relayPin, LOW);
-    relayActivatedByHighTemperature = false;
-    return;
-  }
-
-  if (tempF > 123.0) {  // Temperature check to control relay
-    digitalWrite(relayPin, HIGH);
-    relayActivatedByHighTemperature = true;
-  } else if (tempF < 118.0) {  // Buffer prevents rapid clicking
-    digitalWrite(relayPin, LOW);
-    relayActivatedByHighTemperature = false;
-  }
+  float tempF = mlx.readObjectTempF();       // edge case to prevent relay activation from bad temp reading
+  if (!is_Valid_Temperature(tempF)) return;  // skip if temp reading is bad
+  check_Temperature_Threshold(tempF);        // activate relay if temp reading is good
 }
 
 void buttonCheckRelay() {
@@ -125,15 +84,10 @@ void LCD_AutoRecover(bool lcdOK, bool sensorOK) {
   static bool wasLcdOK = true;
   static bool wasSensorOK = true;
 
-  bool lcdReconnected = (lcdOK && !wasLcdOK);
-  bool sensorReconnected = (sensorOK && !wasSensorOK);
+  bool lcdReconnected = (lcdOK && !wasLcdOK);           // Detect LCD reconnect (was off, now on)
+  bool sensorReconnected = (sensorOK && !wasSensorOK);  // Detect sensor reconnect (was off, now on)
 
-  if (lcdOK && (lcdReconnected || sensorReconnected)) {
-    delay(250);  // Let 5V power and wire contact settle
-    lcd.begin();
-    lcd.backlight();
-    labelsPrinted = false;
-  }
+  reset_LCD_If_Reconnected(lcdOK, lcdReconnected, sensorReconnected);  // Re-init LCD and reset labels if the LCD or sensor just reconnected
 
   wasLcdOK = lcdOK;
   wasSensorOK = sensorOK;
@@ -151,12 +105,12 @@ void checkModuleConnection(const char* moduleName, bool isOK) {
 }
 
 bool isModuleConnected(byte address) {
-  if (address == 0x5A) {
+  if (address == 0x5A) {  // Checks if the temp sensor is connected on hardware I2C (A4/A5)
     Wire.beginTransmission(address);
     return Wire.endTransmission() == 0;
   }
 
-  if (address == 0x27) {
+  if (address == 0x27) {  // Checks if the LCD is connected on Software I2C (D4/D5)
     lcdWire.beginTransmission(address);
     return lcdWire.endTransmission() == 0;
   }
@@ -219,6 +173,76 @@ void DisplayNonContactTemperatureSensorReading() {
   Serial.println();
 }
 
+bool is_Sensor_Ready(bool temperatureSensorModuleOK) {
+  if (!temperatureSensorModuleOK) {
+    digitalWrite(relayPin, LOW);
+    relayActivatedByHighTemperature = false;
+    return false;
+  }
+  return true;
+}
+
+void check_Temperature_Threshold(float tempF) {
+  if (tempF > 130.0) {  // Temperature check to control relay
+    digitalWrite(relayPin, HIGH);
+    relayActivatedByHighTemperature = true;
+  } else if (tempF < 125.0) {  // Buffer prevents rapid clicking
+    digitalWrite(relayPin, LOW);
+    relayActivatedByHighTemperature = false;
+  }
+}
+
+bool is_Valid_Temperature(float tempF) {
+  if (isnan(tempF) || tempF < -94.0 || tempF > 716.0) {  // Edge case to prevent relay activation from bad temp reading
+    digitalWrite(relayPin, LOW);
+    relayActivatedByHighTemperature = false;
+    return false;
+  }
+  return true;
+}
+
+bool handleLowUSBPower(bool lcdModuleOK, float vcc) {
+  if (!powerOK) {
+    digitalWrite(relayPin, LOW);
+    relayActivatedByHighTemperature = false;
+
+    if (lcdModuleOK) {
+      lcd.clear();
+      labelsPrinted = false;
+      lcd.setCursor(0, 0);
+      lcd.print("Low USB Power!");
+      lcd.setCursor(0, 1);
+      lcd.print("Voltage: ");
+      lcd.print(vcc, 2);
+      lcd.print("V");
+    }
+    return false;
+  }
+  return true;
+}
+
+float readVcc() {
+  // Measure internal 1.1V reference against the Nano's 5V rail
+  ADMUX = _BV(REFS0) | _BV(MUX3) | _BV(MUX2) | _BV(MUX1);
+  delay(2);
+  ADCSRA |= _BV(ADSC);
+  while (bit_is_set(ADCSRA, ADSC))
+    ;
+
+  uint8_t low = ADCL;
+  uint8_t high = ADCH;
+  long result = (high << 8) | low;
+  return (result > 0) ? (1125.3 / result) : 0.0;
+}
+
+void reset_LCD_If_Reconnected(bool lcdOK, bool lcdReconnected, bool sensorReconnected) {
+  if (lcdOK && (lcdReconnected || sensorReconnected)) {
+    delay(250);  // Let 5V power and wire contact settle
+    lcd.begin();
+    lcd.backlight();
+    labelsPrinted = false;
+  }
+}
 // Arduino Nano Surface Temperature Reading
 // Arduino Nano
 // Medium breadboard size
@@ -235,7 +259,7 @@ void DisplayNonContactTemperatureSensorReading() {
 // VCC ---------------------------------- → 5V -- Red long wire
 // GND ---------------------------------- → GND - Black long wire
 // SDA ---------------------------------- → D4 -- White long wire
-// SCL ---------------------------------- → D5 -- Grey long wire
+// SCL ---------------------------------- → D5 -- Brown long wire
 
 // 5V Relay Module (SRD-05VDC-SL-C) ----- Arduino Nano
 // + (VCC) ------------------------------ → 5V  -- Red long wire
@@ -270,8 +294,8 @@ void DisplayNonContactTemperatureSensorReading() {
 //      D4/D5, with auto-recovery via LCD_AutoRecover().
 //
 // 4. 5V Relay Module (D2) & USB Fan
-//    - Switches an externally powered fan on COM/NO: ON above 123.0°F, OFF
-//      below 118.0°F.
+//    - Switches an externally powered fan on COM/NO: ON above 125.0°F, OFF
+//      below 120.0°F.
 //
 // 5. Push Button (D3)
 //    - Uses INPUT_PULLUP and buttonCheckRelay() to manually test the relay
@@ -284,12 +308,12 @@ void DisplayNonContactTemperatureSensorReading() {
 //    - Used millis() instead of delay(1000) for instant button response.
 //    - Added Wire.setWireTimeout(3000, true) to reset bus hangs after 3 ms.
 //    - Added checkUSBPower() (4.3V limit) to cut the relay, block the button,
-//      show "Low USB Power!" on the LCD, and reset labelsPrinted.
+//        show "Low USB Power!" on the LCD, and reset labelsPrinted.
 //    - Added return false; fallback in isModuleConnected() for unknown IDs.
 //
 // MLX90614 Temperature Sensor (0x5A)
 //    - Calls mlx.begin() once at boot without a halting while(1) loop so the
-//      board still runs and recovers cleanly if the sensor starts unplugged.
+//        board still runs and recovers cleanly if the sensor starts unplugged.
 //    - Polls connection every second to skip reads when disconnected.
 //    - Rejects NAN and out-of-range temps (-70°C to 380°C / -94°F to 716°F).
 //    - Kept on A4/A5 so sensor power loss cannot pull down the LCD bus.
@@ -297,22 +321,22 @@ void DisplayNonContactTemperatureSensorReading() {
 // 1602A I2C LCD Display (0x27)
 //    - Moved to SoftwareWire (D4/D5) with a 50 ms timeout to isolate it.
 //    - Added LCD_AutoRecover() to re-init (250 ms delay) and reset
-//      labelsPrinted after LCD or sensor reconnects.
+//       labelsPrinted after LCD or sensor reconnects.
 //    - Uses global labelsPrinted flag to print "Surface: " once and update
-//      only column 9 onward with trailing spaces to stop flicker and ghost
-//      digits; clears once when switching to/from disconnect warnings.
+//        only column 9 onward with trailing spaces to stop flicker and ghost
+//        digits; clears once when switching to/from disconnect warnings.
 //
 // 5V Relay Module & USB Fan (D2)
 //    - Added 123.0°F / 118.0°F hysteresis to prevent rapid clicking.
 //    - Forces relay LOW and clears the high-temp flag on disconnect, bad
-//      readings, or low USB power.
+//        readings, or low USB power.
 //    - Wired to COM/NO with separate fan power for safe fail-off and spike
-//      isolation.
+//        isolation.
 //    - Skips auto control while the button is held.
 //
 // Push Button (D3)
 //    - Uses INPUT_PULLUP to prevent floating noise triggers.
 //    - Uses static wasPressed instead of a blocking while loop.
 //    - Skips override when heat-triggered or when USB power is low; resets
-//      flag on disconnect or low power.
+//       flag on disconnect or low power.
 // ---------------------------------------------------------------------------------------------------------------------------------------
